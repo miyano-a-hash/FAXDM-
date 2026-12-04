@@ -910,6 +910,9 @@ class PdfDoc:
     menu_only: bool = False                         # メニュー名だけ照合するレイアウト（2週間分ヨコ・オリジナル など）
     header_note: tuple = ()                         # 注文欄の見出しの年月が掲載期間と合わないとき（PDFの表記, 正しい表記）
     page_png: bytes = b""                           # 電話・FAX番号が文字で読めないときの確認用（原稿を画像にしたもの）
+    header_missing: list = field(default_factory=list)  # 見出しに書かれていない月 [(列, 見出しの文字, 正しい見出し, [日付])]
+    period_extra: list = field(default_factory=list)    # ファイル名の追加の日（「261222-25.270104」の1/4など）
+    period_main_end: Optional[dt.date] = None           # 追加の日を除いた掲載期間の終わり
 
     @property
     def individual(self) -> bool:
@@ -1207,6 +1210,21 @@ def read_pdf(data: bytes, name: str, cfg: Config) -> PdfDoc:
         d.month, d.year = cur_m, cur_y
         prev_day = d.day
 
+    # --- 見出しの年月：その注文欄にある日付の年月がすべて書かれているか ---
+    # （月をまたぐ場合は「2026 年 12 月／ 2027 年 1 月」のように対象の月を書く決まり）
+    header_missing = []
+    for c, h in enumerate(headers):
+        stop_x = min([s.x0 for s in spans if s.text.strip() in ORDER_HEADERS and abs(s.yc - h.yc) < h.size and s.x0 > h.x0]
+                     + [col_right(c)])
+        htxt = "".join(s.text for s in sorted(spans, key=lambda s: s.x0)
+                       if abs(s.yc - h.yc) < h.size * 0.6 and h.x0 - 2 <= s.x0 < stop_x)
+        covered = set(_header_months(htxt))
+        col_days = [d for d in days if d.col == c and d.year and d.month]
+        miss = sorted({d.date for d in col_days if (d.year, d.month) not in covered and d.date})
+        if covered and miss:
+            need = sorted({(d.year, d.month) for d in col_days} | covered)
+            header_missing.append((c, re.sub(r"\s+", "", htxt), _header_text_for(need), miss))
+
     # --- セル範囲 ---
     tabs = []
     for dr in page.get_drawings():
@@ -1500,7 +1518,7 @@ def read_pdf(data: bytes, name: str, cfg: Config) -> PdfDoc:
     qr_urls, qr_note = _read_qr(page)
     return PdfDoc(name, title, zeitaku_edition, period, days, ichioshi, fulltext, footnote_text, warnings,
                   grid_top, phrases, store, prices, qr_urls, qr_note, order_headers, price_labels,
-                  header_note=header_note)
+                  header_note=header_note, header_missing=header_missing)
 
 
 # ----------------------------------------------------------------------------
@@ -1718,6 +1736,64 @@ def _read_pdf_simple(page, name: str, title: str, period, warnings: list, fullte
                   store=store, prices=prices, qr_urls=qr_urls, qr_note=qr_note, menu_only=True)
 
 
+def _header_months(text: str) -> list:
+    """注文欄の見出し「2026 年 12 月／ 2027 年 1 月」「2026年11月/12月」→ [(2026, 12), (2027, 1)]"""
+    t = unicodedata.normalize("NFKC", text or "")
+    out, year, prev_m = [], None, None
+    for m in re.finditer(r"(\d{4})\s*年|(\d{1,2})\s*月", t):
+        if m.group(1):
+            year = int(m.group(1))
+            prev_m = None
+        elif year is not None:
+            mo = int(m.group(2))
+            if prev_m is not None and mo < prev_m:   # 「2026年12月/1月」の1月は翌年
+                year += 1
+            out.append((year, mo))
+            prev_m = mo
+    return out
+
+
+def _header_text_for(ym: list) -> str:
+    """[(2026, 12), (2027, 1)] → 「2026年12月／2027年1月」"""
+    parts, prev_y = [], None
+    for y, mo in ym:
+        parts.append(f"{mo}月" if y == prev_y else f"{y}年{mo}月")
+        prev_y = y
+    return "／".join(parts)
+
+
+def _period_extras(text: str, period) -> list:
+    """ファイル名の掲載期間の後ろにある追加の日。
+    「261222-25.270104」→ [2027/1/4]、「261208-21.25」→ [12/25]、「261222-25.0104」→ [1/4]"""
+    if not period:
+        return []
+    t = unicodedata.normalize("NFKC", re.sub(r"[\u2460-\u2473\u24EA\u2776-\u277F]", " ", text or ""))
+    m = re.search(r"\d{6}\s*-\s*\d{2,4}((?:[.・,、]\d{1,6})+)", t)
+    if not m:
+        return []
+    end, out = period[2], []
+    for tok in re.findall(r"\d+", m.group(1)):
+        try:
+            if len(tok) == 6:      # 270104（年月日）
+                d = dt.date(2000 + int(tok[:2]), int(tok[2:4]), int(tok[4:]))
+            elif len(tok) == 4:    # 0104（月日）
+                d = dt.date(end.year, int(tok[:2]), int(tok[2:]))
+                if d < end:
+                    d = d.replace(year=end.year + 1)
+            elif len(tok) <= 2:    # 25（日）
+                mo, y = end.month, end.year
+                if int(tok) < end.day:
+                    mo, y = (1, y + 1) if mo == 12 else (mo + 1, y)
+                d = dt.date(y, mo, int(tok))
+            else:
+                continue
+        except ValueError:
+            continue
+        if d > end:
+            out.append(d)
+    return sorted(set(out))
+
+
 def _period_no_send(text: str):
     # 「FAXDM①261209-15」の「①」は正規化で「1」になり期間とくっつくので、先に外す
     t = unicodedata.normalize("NFKC", re.sub(r"[\u2460-\u2473\u24EA\u2776-\u277F]", " ", text or ""))
@@ -1734,9 +1810,7 @@ def _period_no_send(text: str):
     m = re.search(r"(?<!\d)(\d{2})(\d{2})(\d{2})\s*-\s*(\d{1,2})((?:[.・,、]\d{1,2})*)(?!\d)", t)
     if not m:
         return None
-    y, m1, d1, d2 = map(int, m.groups()[:4])
-    if m.group(5):
-        d2 = int(re.findall(r"\d{1,2}", m.group(5))[-1])
+    y, m1, d1, d2 = map(int, m.groups()[:4])   # 「.25」などの追加の日は _period_extras で扱う
     try:
         start = dt.date(2000 + y, m1, d1)
         if d2 >= d1:
@@ -2624,6 +2698,12 @@ def run_checks(pdf: PdfDoc, masters: dict, fax: list, cfg: Config, stores: Optio
         add("高", CAT7, None, "", "注文欄の見出し（年月）", got_h, exp_h,
             f"ファイル名の掲載期間からすると「{exp_h}」のはずですが、注文欄の見出しが「{got_h}」になっています")
         mark(CAT7, False)
+    for c, htxt, need, miss in pdf.header_missing:
+        where = (f"{'左' if c == 0 else '右'}の注文欄" if len(pdf.order_headers) > 1 else "注文欄")
+        add("高", CAT7, miss[0], "", "注文欄の見出し（対象月）", htxt, need,
+            f"{where}に{'、'.join(fmt_date(x) for x in miss)}がありますが、見出しにその月が書かれていません。"
+            f"月をまたぐ場合は、見出しに対象の月を書く決まりです（「{need}」）")
+        mark(CAT7, False)
     if pdf.days and pdf.days[0].date and pdf.days[-1].date:  # 読めない日付があっても止まらないように
         first, last = pdf.days[0].date, pdf.days[-1].date
         if pdf.period:
@@ -2648,6 +2728,8 @@ def run_checks(pdf: PdfDoc, masters: dict, fax: list, cfg: Config, stores: Optio
         for dd, md in sorted(masters.items()):
             if sample:   # サンプルDMは月別マスタと照合しない
                 break
+            if pdf.period_extra and pdf.period_main_end and dd > pdf.period_main_end and dd not in pdf.period_extra:
+                continue   # 「261222-25.270104」の12/26〜1/3のように、ファイル名で載せない日（お休みなど）
             if first <= dd <= last and md.is_full and dd not in pdf_dates:
                 add("高", CAT7, dd, WEEKDAY_JA[dd.weekday()], "掲載漏れ", "（なし）", md.fields.get("main", ""),
                     f"月別マスタでは{fmt_date(dd)}に献立がありますが、PDFの掲載期間内にこの日がありません")
@@ -2929,6 +3011,11 @@ def write_report(pdf: PdfDoc, findings: list, status: dict, masters: dict, notes
 def run_one(name: str, data: bytes, src: MasterSource, cfg: Config, sample_files: Optional[list] = None) -> dict:
     src.notes = []
     pdf = read_pdf(data, name, cfg)
+    extras = _period_extras(name, pdf.period)
+    if extras:   # 「261222-25.270104」のように追加の日があれば、掲載期間の終わりをその日にする
+        pdf.period_main_end = pdf.period[2]
+        pdf.period_extra = extras
+        pdf.period = (pdf.period[0], pdf.period[1], max(extras))
     if pdf.individual and not (pdf.store.get("tel") and pdf.store.get("fax")) and ocr_available():
         pdf.page_png = render_page_png(data)   # 文字で読めない電話・FAX番号を画像で確かめるため
     sample_menu = None
