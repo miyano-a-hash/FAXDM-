@@ -554,7 +554,10 @@ class MasterSource:
             self.notes.append(f"月別マスタ「{name}」を読み込めませんでした：{e}")
             return {}
         if not got:
-            self.notes.append(f"月別マスタ「{name}」が見つかりません")
+            self.notes.append(f"月別マスタ「{name}」が見つかりません。app.py の MASTER_SHEETS にも、マスタのフォルダの中にも"
+                              f"この名前のシートがありませんでした。シート名が「{name}」になっているか、フォルダの共有設定が"
+                              f"「リンクを知っている全員」になっているかを確認してください。急ぐときは、左の「未登録の月のURL」に"
+                              f"シートのURLを貼ると使えます")
             return {}
         data, fname = got
         return parse_monthly_master(io.BytesIO(data), fname, year, month, self.cfg)
@@ -654,8 +657,47 @@ def fetch_sheet(sheet_id: str):
     return r.content, name
 
 
-def sheet_provider(master_sheets: dict, extra_urls: list, faxdm_id: str, faxdm_name: str, store_id: str = ""):
-    """スプレッドシートのURLから読む。月別マスタは名前で探し、登録がなければ追加URLの中から探す"""
+@st.cache_data(ttl=600, show_spinner=False)
+def folder_sheet_ids(folder_id: str) -> dict:
+    """共有リンクが有効なGoogleドライブのフォルダから、スプレッドシートの「名前 → ID」を読む。
+    サービスアカウントなしで使える（フォルダの共有設定が「リンクを知っている全員」の場合）。読めなければ空"""
+    import html as _html
+    import json
+    import requests
+    out = {}
+    if not folder_id:
+        return out
+    # ① 埋め込み用の一覧ページ（シンプルなHTML）
+    try:
+        r = requests.get(f"https://drive.google.com/embeddedfolderview?id={folder_id}", timeout=30)
+        if r.status_code == 200:
+            for m in re.finditer(r'id="entry-([A-Za-z0-9_-]{20,})".*?class="flip-entry-title">(.*?)</div>', r.text, re.S):
+                name = unicodedata.normalize("NFC", _html.unescape(re.sub(r"<[^>]+>", "", m.group(2))).strip())
+                if name:
+                    out.setdefault(name, m.group(1))
+    except Exception:
+        pass
+    # ② 読めなければ、通常のフォルダページに埋め込まれたデータから探す
+    if not out:
+        try:
+            r = requests.get(f"https://drive.google.com/drive/folders/{folder_id}", timeout=30)
+            t = r.text.replace("\\x22", '"').replace("\\/", "/")
+            pat = r'"([A-Za-z0-9_-]{25,})",\["' + re.escape(folder_id) + r'"\],"((?:[^"\\]|\\.)+)","application/vnd\.google-apps\.spreadsheet"'
+            for m in re.finditer(pat, t):
+                try:
+                    name = json.loads('"' + m.group(2) + '"')
+                except Exception:
+                    name = m.group(2)
+                out.setdefault(unicodedata.normalize("NFC", name.strip()), m.group(1))
+        except Exception:
+            pass
+    return out
+
+
+def sheet_provider(master_sheets: dict, extra_urls: list, faxdm_id: str, faxdm_name: str, store_id: str = "",
+                   folder_id: str = ""):
+    """スプレッドシートのURLから読む。月別マスタは名前で探す。
+    探す順番：追加URL → MASTER_SHEETS（app.pyの一覧）→ マスタのフォルダ（DRIVE_FOLDER_ID）の中"""
     extra_ids = [i for i in (sheet_id_from(u) for u in extra_urls) if i]
 
     def get(name: str):
@@ -675,6 +717,11 @@ def sheet_provider(master_sheets: dict, extra_urls: list, faxdm_id: str, faxdm_n
         sid = sheet_id_from(master_sheets.get(name, ""))
         if sid:
             data, _ = fetch_sheet(sid)
+            return data, name
+        # MASTER_SHEETS に登録がない月（例：2701_やどかり）は、マスタのフォルダの中から同じ名前のシートを探す
+        hit = folder_sheet_ids(folder_id).get(unicodedata.normalize("NFC", name)) if folder_id else None
+        if hit:
+            data, _ = fetch_sheet(hit)
             return data, name
         return None
     return get
@@ -2945,13 +2992,15 @@ def main():
                        "（月をまたぐ場合は両方の月）。")
             st.caption("登録済み：" + (f"{months[0][:4]}〜{months[-1][:4]}" if months else "なし")
                        + "　／　FaxDM訴求文　／　店舗マスタ（個別原稿のとき）")
+            st.caption("登録のない月（例：2701_やどかり）は、マスタのフォルダの中から同じ名前のシートを自動で探します。")
             extra = st.text_area("未登録の月のURL（1行に1つ）", height=90,
                                  placeholder="https://docs.google.com/spreadsheets/d/.../edit",
                                  help="MASTER_SHEETS に登録していない月だけ貼ってください。"
                                       "毎月使うなら app.py の MASTER_SHEETS に1行追加すると、貼らなくて済みます。")
             faxdm_url = sec.get("faxdm_sheet_id", FAXDM_SHEET_ID)
             provider = sheet_provider(MASTER_SHEETS, extra.splitlines(), faxdm_url, cfg.faxdm_name,
-                                      sec.get("store_sheet_id", STORE_SHEET_ID))
+                                      sec.get("store_sheet_id", STORE_SHEET_ID),
+                                      sec.get("drive_folder_id", DRIVE_FOLDER_ID))
             st.caption("※ シートの共有設定は「リンクを知っている全員」が「閲覧者」にしてください。")
             if st.button("🔄 マスタを今すぐ取り直す"):
                 st.cache_data.clear()
@@ -3011,4 +3060,4 @@ def main():
                 show_result(r)
 
 
-main()
+main()
