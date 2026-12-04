@@ -82,6 +82,12 @@ ICON_COLORS = {
 }
 # ラベルにこの語が含まれる日を「ご飯変更不可の日」とする
 RICE_WORDS = ["混ぜご飯", "混ぜ麺", "ふりかけ"]
+# ラベルがこの語の日は、色が付いていても原稿にアイコンを付けない（アイコンの照合をしない）。大文字・小文字は区別しない
+ICON_IGNORE_LABELS = ["week"]
+# ラベルに「贅沢プレ」が含まれる日は、色に関係なく贅沢プレミアム。
+# うすい赤（#F4CCCC）は、ラベルに「贅沢プレ」がなければアイコンなし（「week」など）
+ZEITAKU_PRE_RED = "F4CCCC"
+ZEITAKU_PRE_WORD = "贅沢プレ"
 # 贅沢あり版に必要な文言
 ZEITAKU_REQUIRED = ["●上記メニューに加え、副菜2種とサラダ（もしくはデザート）がつきます。"]
 # 全版共通で必要な文言
@@ -437,13 +443,24 @@ def parse_monthly_master(src, source_name: str, year: int, month: int, cfg: Conf
             lc = ws.cell(r, label_col)
             label = "" if lc.value is None else str(lc.value).strip()
             color = _rgb_of(lc)
-            itype = _color_to_type(color, cfg.icon_colors)
+            near_red = bool(color) and all(abs(int(color[i:i + 2], 16) - int(ZEITAKU_PRE_RED[i:i + 2], 16)) <= 6
+                                           for i in (0, 2, 4))   # #F4CCCC とほぼ同じ色
+            if near_red:
+                # うすい赤（#F4CCCC）：ラベルに「贅沢プレ」があれば贅沢プレミアム、なければアイコンなし
+                itype = "贅沢プレミアム" if ZEITAKU_PRE_WORD in label else None
+            else:
+                itype = _color_to_type(color, cfg.icon_colors)
             for w in cfg.rice_words:
                 if w in label:
                     rice = w
                     break
             if rice and itype:
                 itype = None
+            if label.strip().lower() in ICON_IGNORE_LABELS:   # 「week」の日は原稿にアイコンを付けない
+                itype = None
+            if ZEITAKU_PRE_WORD in label:
+                # ラベルに「贅沢プレ」とあれば、色に関係なく贅沢プレミアム（色は手で塗るので少し違うことがある）
+                itype = "贅沢プレミアム"
             if itype in ("プレミアム", "フェア"):
                 event = label
             elif itype and label not in TYPE_ALIASES:
