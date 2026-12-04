@@ -408,10 +408,18 @@ def parse_monthly_master(src, source_name: str, year: int, month: int, cfg: Conf
         v = ws.cell(r, day_col).value
         if v is None:
             continue
-        if isinstance(v, dt.datetime):
-            d = v.date()
-        elif isinstance(v, dt.date):
-            d = v
+        if isinstance(v, (dt.datetime, dt.date)):
+            d = v.date() if isinstance(v, dt.datetime) else v
+            # 年をつけずに「1/4」と入力すると、入力した年（例：2026年）の日付になることがある。
+            # マスタの月（例：2701_やどかり → 2027年1月）と前後の月なら、年をマスタに合わせる
+            exp_y = {month: year,
+                     (month - 2) % 12 + 1: year if month > 1 else year - 1,   # 前の月（1月号の12月の日付など）
+                     month % 12 + 1: year if month < 12 else year + 1}.get(d.month)   # 次の月
+            if exp_y is not None and d.year != exp_y and abs(d.year - exp_y) == 1:
+                try:
+                    d = d.replace(year=exp_y)
+                except ValueError:
+                    pass
         elif isinstance(v, (int, float)) and 1 <= int(v) <= 31:
             try:
                 d = dt.date(year, month, int(v))
