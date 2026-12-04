@@ -1326,6 +1326,7 @@ def read_pdf(data: bytes, name: str, cfg: Config) -> PdfDoc:
         has_bullet = any(s.text.strip().startswith("●") for s in cell)
         side_lines, z_lines = [], []
         cur_item = None
+        item_left = None   # 「●」なしのレイアウトで、メニュー行の左端（1行目の書き出し位置）
         for ln in lines:
             sp = ln["spans"]
             bullet = next((s for s in sp if s.text.strip().startswith("●")), None)
@@ -1342,9 +1343,16 @@ def read_pdf(data: bytes, name: str, cfg: Config) -> PdfDoc:
             elif cur_item is not None and has_bullet:
                 cur_item[0] = fix_extract(cur_item[0] + _join(sp))
                 cur_item[1] = True
+            elif cur_item is not None and item_left is not None and sp[0].x0 - item_left > max(sp[0].size, 6) * 0.8:
+                # 「●」なしのレイアウトで、字下げした行は前のメニューの2行目
+                # （例：12/23「肉比率80%超！」の下の「ごろっと肉団子のトマト煮込み」）
+                cur_item[0] = fix_extract(cur_item[0] + " " + _join(sp))
+                cur_item[1] = True
             else:  # 「●」が付いていないレイアウト：1行＝1品
                 cur_item = [fix_extract(_join(sp)), False, rice_here]
                 d.items.append(cur_item)
+                if item_left is None:
+                    item_left = sp[0].x0
         d.side_lines = side_lines
         raw = "".join(side_lines)
         d.sides_raw = raw
@@ -2388,11 +2396,30 @@ def run_checks(pdf: PdfDoc, masters: dict, fax: list, cfg: Config, stores: Optio
             pdf_vals["main"] = (items[0][0], items[0][1])
         if len(items) >= 2:
             pdf_vals["submain"] = (items[1][0], items[1][1])
-        for it in items[2:]:
-            add("中", CAT2, d.date, wd, "メニュー行", it[0], "",
-                "この日の欄に「●」の行が3つ以上あり、メイン・サブメインのどちらにも当てはまらない行があります")
-            mark(CAT2, False)
         side_word = re.sub(r"[\s・●/／]", "", unicodedata.normalize("NFKC", "".join(d.side_lines)))
+        # ── 照合のやり方 ──
+        # その日の欄の文字（改行・空白なし）の中に、マスタのメニュー名がそのまま含まれていれば一致とする。
+        # 行の分け方（「●」の有無・2行への折り返し・字下げ）に左右されないため。
+        # 含まれていないものだけ、行ごとに比べて「どこがどう違うか」を指摘する。
+        side_ph = (not pdf.zeitaku) and side_word in SIDE_PLACEHOLDERS
+        chk_fields = (["main", "submain"] + ZEITAKU_FIELDS) if pdf.zeitaku else \
+            (["main", "submain"] if side_ph else MENU_FIELDS)
+        cell_parts = [it[0] for it in items] + ([] if (pdf.zeitaku or side_ph) else list(d.side_lines)) \
+            + list(d.zeitaku_lines)
+        rest = no_ws("".join(fix_extract(x) for x in cell_parts))
+        contained = {}
+        for f in sorted(chk_fields, key=lambda f: -len(no_ws(md.fields.get(f, "")))):   # 長い名前から
+            mvk = no_ws(md.fields.get(f, ""))
+            if mvk and mvk in rest:
+                contained[f] = True
+                rest = rest.replace(mvk, "\x00", 1)
+        all_found = all(contained.get(f) or not no_ws(md.fields.get(f, "")) for f in chk_fields)
+        leftover = re.sub(r"[\x00/／・●:：、,\s]", "", rest)
+        if not all_found:   # マスタのメニュー名がすべて載っていれば、行の数は問わない（余分な文字は別に指摘）
+            for it in items[2:]:
+                add("中", CAT2, d.date, wd, "メニュー行", it[0], "",
+                    "この日の欄に「●」の行が3つ以上あり、メイン・サブメインのどちらにも当てはまらない行があります")
+                mark(CAT2, False)
         if not pdf.zeitaku and side_word in SIDE_PLACEHOLDERS:
             # 新店舗用のサンプルDMなど、副菜を「・その他副菜」とまとめて書く原稿：副菜・サラダは照合しない
             fields = ["main", "submain"]
@@ -2432,15 +2459,32 @@ def run_checks(pdf: PdfDoc, masters: dict, fax: list, cfg: Config, stores: Optio
                 z1, z2 = md.fields["zeitaku1"], md.fields["zeitaku2"]
                 ls = d.zeitaku_lines
                 cut = next((k for k in range(1, len(ls)) if no_ws("".join(ls[:k])) == no_ws(z1)), None)
-                if cut is None:
-                    cut = next((k for k in range(1, len(ls)) if no_ws("".join(ls[k:])) == no_ws(z2)), len(ls) - 1)
-                pdf_vals["zeitaku1"] = ("".join(ls[:cut]), cut > 1)
-                pdf_vals["zeitaku2"] = ("".join(ls[cut:]), len(ls) - cut > 1)
-                d.zeitaku = [pdf_vals["zeitaku1"], pdf_vals["zeitaku2"]]
+                if cut is None and no_ws("".join(ls)) == no_ws(z1):
+                    # 全部の行で贅沢弁当1（例：12/22「有頭大海老フライ／トマトクリーミーソース」）→ 贅沢弁当2は記載なし
+                    pdf_vals["zeitaku1"] = (" ".join(ls), True)
+                    pdf_vals.pop("zeitaku2", None)
+                    d.zeitaku = [pdf_vals["zeitaku1"]]
+                else:
+                    if cut is None:
+                        cut = next((k for k in range(1, len(ls)) if no_ws("".join(ls[k:])) == no_ws(z2)), len(ls) - 1)
+                    pdf_vals["zeitaku1"] = ("".join(ls[:cut]), cut > 1)
+                    pdf_vals["zeitaku2"] = ("".join(ls[cut:]), len(ls) - cut > 1)
+                    d.zeitaku = [pdf_vals["zeitaku1"], pdf_vals["zeitaku2"]]
             fields = ["main", "submain"] + ZEITAKU_FIELDS
         for f in fields:
             mv = md.fields.get(f, "")
             pv = pdf_vals.get(f)
+            if contained.get(f):
+                # 欄の中にマスタのメニュー名がそのまま含まれている → 一致。
+                # 行の分け方が合っていて、スペースの種類（全角／半角）だけが違うときは「低」で知らせる
+                if pv is not None:
+                    res, note = compare_text(pv[0], mv, pv[1])
+                    if res == "低":
+                        add(res, CAT2, d.date, wd, FIELD_JA[f], describe_ws(fix_extract(pv[0])), describe_ws(mv.strip()), note)
+                        mark(CAT2, False)
+                continue
+            if pv is not None and any(contained.get(g) and no_ws(pv[0]) == no_ws(md.fields.get(g, "")) for g in chk_fields if g != f):
+                pv = None   # 行の分け方がずれて、別の列で一致済みのメニューが入っている → この列は記載なし
             if pv is None:
                 if mv.strip():
                     add("高", CAT2, d.date, wd, FIELD_JA[f], "（記載なし）", mv,
@@ -2458,6 +2502,10 @@ def run_checks(pdf: PdfDoc, masters: dict, fax: list, cfg: Config, stores: Optio
                     describe_ws(mv.strip()) if res == "低" else mv.strip(),
                     f"月別マスタの{f}列と一致しません：{note}" if res == "高" else note)
                 mark(CAT2, False)
+        if all_found and len(leftover) >= 2:
+            add("中", CAT2, d.date, wd, "メニュー欄", leftover, "",
+                f"マスタのメニュー名はすべて載っていますが、この日の欄にマスタのどの列にもない文字「{leftover}」があります（余分な文字や入力ミスがないか確認）")
+            mark(CAT2, False)
         for it in extra:
             row_texts = [md.memo] + list(md.fields.values())
             hit = any(it[0] and no_ws(it[0]) in no_ws(t) for t in row_texts if t)
